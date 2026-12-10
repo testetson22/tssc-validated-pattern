@@ -90,8 +90,13 @@ spec:
           mountPath: /tekton/home/agent-skills/test-generation-unit
           readOnly: true
       computeResources:
+        # The step is LLM-bound: it waits on the AI backend far longer than it
+        # computes, and there is no CPU limit, so the request is a scheduling
+        # hint only. 150m keeps dense demo clusters (every worker pinned within
+        # ~200m of fully requested by the platform stack) able to admit the
+        # pod; unbounded burst above the request preserves compile speed.
         requests:
-          cpu: 500m
+          cpu: 150m
           memory: 2Gi
         limits:
           memory: 4Gi
