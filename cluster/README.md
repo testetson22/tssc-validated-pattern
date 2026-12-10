@@ -192,6 +192,41 @@ ingress. A manual private-CA deployment must create a ConfigMap containing
 `components.rhtpaPrerequisites.caConfigMap` to its name. The coordinator sets
 this value explicitly when it creates/reuses its ingress CA ConfigMap.
 
+#### Cluster-Level Trust Consumers
+
+Two trust consumers added with the install-time CI automation live outside
+the component Applications on private-CA clusters, because their Deployments
+are owned by operators and cannot be patched directly (the OpenShift
+Pipelines operator reverts template edits):
+
+- **Pipelines-as-Code** lists each Git repository's `.tekton/` directory
+  through the GitLab API while processing push events. Its trust comes from
+  the cluster Proxy: the operator replicates `spec.trustedCA` into the
+  `config-trusted-cabundle` ConfigMap its Deployments read via `SSL_CERT_DIR`.
+  The coordinator appends the router CA to `openshift-config/user-ca-bundle`
+  and points the Proxy at it; a Proxy that references any other trustedCA is
+  treated as platform-managed and left alone. The Deployments cache their
+  trust pool, so they must be restarted once the operator has rewritten
+  `config-trusted-cabundle`.
+- **TaskRun pods** clone from GitLab through the catalog `git-clone` Task,
+  which sets `git http.sslCAInfo` from `/mnt/trusted-ca/ca-bundle.crt`. That
+  mount is fed by a per-namespace `trusted-ca` ConfigMap which nothing
+  populates when the Proxy trustedCA was unset at install time. The
+  coordinator appends the router CA to `tssc-app-ci/trusted-ca`; new TaskRun
+  pods pick it up on admission, existing runs need recreation.
+
+Both steps (plus the `ssc-router-ca` ConfigMaps) run idempotently during
+`--apply`, and standalone for any layout via:
+
+```
+cluster/ssc-demo-deploy.py --ensure-trust --values <private-values>
+```
+
+The remaining trust hooks are applied by `--apply` or its documented manual
+equivalents: the RHTPA server `SSL_CERT_FILE` mount, the Argo CD
+`argocd-tls-certs-cm` entry for GitLab-backed Applications (followed by a
+repo-server restart), and the Argo controller RBAC grant.
+
 Artifactory is prepared and awaited first, excluding placeholder Secret stubs.
 Then bootstrap Applications are created/reused one at a time in configured
 sync-wave order, waiting for each Argo sync operation to finish before starting

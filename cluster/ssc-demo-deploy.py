@@ -388,6 +388,22 @@ class Deployment:
         if "RespectIgnoreDifferences=true" not in sync_options:
             sync_options.append("RespectIgnoreDifferences=true")
 
+    def ingress_certificate_pem(self):
+        """Return the cluster's ingress router CA as PEM, cached per instance."""
+        if getattr(self, "ingress_ca_pem", None):
+            return self.ingress_ca_pem
+        secret = self.get("secret", "router-ca", "openshift-ingress-operator")
+        certificate = (secret or {}).get("data", {}).get("tls.crt")
+        require(certificate, "OpenShift ingress CA Secret openshift-ingress-operator/router-ca has no tls.crt")
+        try:
+            pem = base64.b64decode(certificate, validate=True).decode("ascii")
+        except (ValueError, UnicodeError):
+            raise DeploymentError("OpenShift ingress CA certificate is not valid base64 PEM") from None
+        require("-----BEGIN CERTIFICATE-----" in pem and "-----END CERTIFICATE-----" in pem,
+                "OpenShift ingress CA Secret does not contain a PEM certificate")
+        self.ingress_ca_pem = pem
+        return pem
+
     def ensure_ingress_ca_configmaps(self):
         targets = set()
         prerequisites = self.components.get("rhtpaPrerequisites", {})
@@ -402,16 +418,7 @@ class Deployment:
         if not targets:
             return
 
-        secret = self.get("secret", "router-ca", "openshift-ingress-operator")
-        certificate = (secret or {}).get("data", {}).get("tls.crt")
-        require(certificate, "OpenShift ingress CA Secret openshift-ingress-operator/router-ca has no tls.crt")
-        try:
-            pem = base64.b64decode(certificate, validate=True).decode("ascii")
-        except (ValueError, UnicodeError):
-            raise DeploymentError("OpenShift ingress CA certificate is not valid base64 PEM") from None
-        require("-----BEGIN CERTIFICATE-----" in pem and "-----END CERTIFICATE-----" in pem,
-                "OpenShift ingress CA Secret does not contain a PEM certificate")
-        self.ingress_ca_pem = pem
+        pem = self.ingress_certificate_pem()
 
         for namespace, name in sorted(targets):
             if not self.get("namespace", namespace):
@@ -455,6 +462,100 @@ class Deployment:
         self.oc("-n", namespace, "rollout", "status", "deployment/server",
                 f"--timeout={self.args.timeout}s", timeout=self.args.timeout + 30)
         print("RHTPA server now trusts the cluster ingress CA; Argo ignores only its env, CA mount, and rollout strategy overrides.")
+
+    def ensure_cluster_proxy_trust(self):
+        """Feed the cluster Proxy trustedCA with the ingress router CA.
+
+        Consumers whose Deployments the operator owns cannot be patched
+        individually: Pipelines-as-Code reads the GitLab API through the
+        public route while processing push events, and the OpenShift
+        Pipelines operator reverts env/mount edits to its Deployments. The
+        Proxy trustedCA is the supported channel -- the operator replicates
+        it into config-trusted-cabundle, which its Deployments read through
+        SSL_CERT_DIR, and the per-namespace trusted-ca ConfigMaps for
+        TaskRun pods flow from it as well. A proxy
+        reference set to anything but this bundle is platform-managed and
+        never overridden. Restart the OpenShift Pipelines Deployments once
+        the operator has rewritten config-trusted-cabundle: those processes
+        cache their trust pool at startup.
+        """
+        proxy = self.get("proxy", "cluster")
+        if not proxy:
+            print("No cluster Proxy object found; skipping Proxy trustedCA wiring.")
+            return
+        managed = ((proxy.get("spec") or {}).get("trustedCA") or {}).get("name", "")
+        if managed and managed != "user-ca-bundle":
+            print(f"Cluster Proxy trustedCA is platform-managed ({managed}); leaving it unchanged.")
+            print("Verify Pipelines-as-Code can verify the GitLab route certificate; reconcile trust deliberately if not.")
+            return
+        pem = self.ingress_certificate_pem()
+        existing = self.get("configmap", "user-ca-bundle", "openshift-config") or {}
+        bundle = (existing.get("data") or {}).get("ca-bundle.crt", "")
+        if pem.strip() in bundle:
+            print("Reuse user-ca-bundle: the ingress CA is already trusted.")
+        else:
+            merged = bundle + ("\n" if bundle and not bundle.endswith("\n") else "") + pem
+            configmap = {"apiVersion": "v1", "kind": "ConfigMap",
+                         "metadata": {"name": "user-ca-bundle", "namespace": "openshift-config",
+                                      "labels": {"app.kubernetes.io/managed-by": "ssc-demo-deploy"}},
+                         "data": {"ca-bundle.crt": merged}}
+            self.apply([configmap])
+            print("Appended the ingress CA to openshift-config/user-ca-bundle.")
+        if managed != "user-ca-bundle":
+            self.oc("patch", "proxy", "cluster", "--type=merge",
+                    "-p", json.dumps({"spec": {"trustedCA": {"name": "user-ca-bundle"}}}))
+            print("Cluster Proxy now references user-ca-bundle; operators replicate it into their trust channels.")
+
+    def ensure_taskpod_trust_configmap(self):
+        """Populate the pipeline namespace's trusted-ca ConfigMap.
+
+        The catalog git-clone Task configures `git http.sslCAInfo` from
+        /mnt/trusted-ca/ca-bundle.crt, and OpenShift Pipelines mounts that
+        path from a per-namespace trusted-ca ConfigMap. Nothing creates it
+        on a private-CA cluster whose Proxy trustedCA was unset at install
+        time, so push-triggered clones fail certificate verification. The
+        merge is append-only so an operator-maintained bundle keeps its
+        existing certificates; TaskRun pods pick the ConfigMap up on their
+        next admission without any pipeline change.
+        """
+        pem = self.ingress_certificate_pem()
+        namespace = self.ns
+        if not self.get("namespace", namespace):
+            self.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace}}])
+        existing = self.get("configmap", "trusted-ca", namespace) or {}
+        bundle = (existing.get("data") or {}).get("ca-bundle.crt", "")
+        if pem.strip() in bundle:
+            print(f"Reuse trusted-ca ConfigMap {namespace}/trusted-ca: the ingress CA is already present.")
+            return
+        merged = bundle + ("\n" if bundle and not bundle.endswith("\n") else "") + pem
+        configmap = {"apiVersion": "v1", "kind": "ConfigMap",
+                     "metadata": {"name": "trusted-ca", "namespace": namespace,
+                                  "labels": {"app.kubernetes.io/managed-by": "ssc-demo-deploy"}},
+                     "data": {"ca-bundle.crt": merged}}
+        self.apply([configmap])
+        print(f"Appended the ingress CA to {namespace}/trusted-ca for TaskRun git-clone verification.")
+
+    def ensure_cluster_trust(self):
+        """Idempotent cluster-side trust provisioning for private-CA installs.
+
+        The component Applications carry their own CA knobs (hooks, loader
+        jobs, RHTPA server patches), but the two trust consumers the rhdp-fsc
+        automation added live at cluster level and outside their reach:
+        Pipelines-as-Code (operator-managed, Proxy-fed) and TaskRun git-clone
+        (per-namespace trusted-ca). Safe to re-run at any stage; every step
+        reuses matching state and refuses to override a platform-managed
+        Proxy trustedCA.
+        """
+        config = merge(load_yaml(ROOT / "bootstrap/values.yaml"), self.override)
+        self.domain = config["deployer"]["domain"]
+        require(valid_domain(self.domain), "Set deployer.domain to the real apps subdomain")
+        self.ns = config["pipelineNamespace"]
+        self.components = config["components"]
+        self.ensure_ingress_ca_configmaps()
+        self.ensure_cluster_proxy_trust()
+        self.ensure_taskpod_trust_configmap()
+        print("Trust hooks owned by --apply or the runbook remain: RHTPA server CA mount, "
+              "argocd-tls-certs-cm for GitLab-backed Applications, Argo controller RBAC.")
 
     def patch_rhtpa_cpu_requests(self):
         require(self.rhtpa_cpu_request, "RHTPA CPU request was not selected during cluster preflight")
@@ -1203,6 +1304,8 @@ class Deployment:
         run(["bash", helper, "--bootstrap-gitops"], timeout=self.args.timeout * 6, env=environment)
         run(["bash", helper, "--prepare-gitops", "--allow-demo-cluster-admin"], timeout=self.args.timeout * 6, env=environment)
         self.ensure_ingress_ca_configmaps()
+        self.ensure_cluster_proxy_trust()
+        self.ensure_taskpod_trust_configmap()
         self.apply([{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "artifactory"}}])
         for name, data in self.artifactory_secrets.items():
             self.secret(name, "artifactory", data)
@@ -1266,6 +1369,7 @@ def parser():
     mode.add_argument("--plan", action="store_true", help="Offline configuration/render checks (default)")
     mode.add_argument("--apply", action="store_true", help="Fetch configured source and deploy; mutates cluster resources")
     mode.add_argument("--cleanup-plan", action="store_true", help="Read-only cluster cleanup inventory; no deletion option")
+    mode.add_argument("--ensure-trust", action="store_true", help="Idempotent cluster-side CA trust provisioning for private-CA installs; no component deployment")
     result.add_argument("--values", type=Path, required=True, help="Durable private YAML outside the checkout")
     result.add_argument("--source-dir", type=Path, default=ROOT, help="Checkout to inspect for offline plan only")
     result.add_argument("--repo-url", help="Required by --init-values")
@@ -1289,6 +1393,8 @@ def main(argv=None):
         deployment = Deployment(args)
         if args.cleanup_plan:
             print(json.dumps(deployment.cleanup_plan(), indent=2))
+        elif args.ensure_trust:
+            deployment.ensure_cluster_trust()
         elif not args.apply:
             deployment.prepare_source(args.source_dir.resolve())
             deployment.show_plan()

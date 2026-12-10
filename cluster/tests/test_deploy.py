@@ -141,6 +141,90 @@ class DeploymentSafetyTests(unittest.TestCase):
         self.instance.oc.assert_called_once()
         self.assertIn("rollout", self.instance.oc.call_args.args)
 
+    PEM = "-----BEGIN CERTIFICATE-----\nrouter-ca\n-----END CERTIFICATE-----\n"
+    OTHER = "-----BEGIN CERTIFICATE-----\ncluster-ca\n-----END CERTIFICATE-----\n"
+
+    def test_proxy_trust_never_overrides_platform_managed_trusted_ca(self):
+        self.instance.ingress_ca_pem = self.PEM
+        self.instance.get = Mock(return_value={"spec": {"trustedCA": {"name": "corp-ca"}}})
+        self.instance.apply = Mock()
+        self.instance.oc = Mock()
+        self.instance.ensure_cluster_proxy_trust()
+        self.instance.apply.assert_not_called()
+        self.instance.oc.assert_not_called()
+
+    def test_proxy_trust_appends_router_ca_and_references_bundle(self):
+        self.instance.ingress_ca_pem = self.PEM
+        self.instance.get = Mock(side_effect=[
+            {"spec": {"trustedCA": {"name": ""}}},
+            {"data": {"ca-bundle.crt": self.OTHER}}])
+        self.instance.apply = Mock()
+        self.instance.oc = Mock()
+        self.instance.ensure_cluster_proxy_trust()
+        documents = [doc for call in self.instance.apply.call_args_list for doc in call.args[0]]
+        merged = documents[0]["data"]["ca-bundle.crt"]
+        self.assertEqual(documents[0]["metadata"]["name"], "user-ca-bundle")
+        self.assertEqual(documents[0]["metadata"]["namespace"], "openshift-config")
+        self.assertIn(self.OTHER.strip(), merged)
+        self.assertIn(self.PEM.strip(), merged + "\n" if not merged.endswith("\n") else merged)
+        self.assertTrue(merged.rstrip("\n").endswith(self.PEM.strip()))
+        self.instance.oc.assert_called_once_with(
+            "patch", "proxy", "cluster", "--type=merge",
+            "-p", json.dumps({"spec": {"trustedCA": {"name": "user-ca-bundle"}}}))
+
+    def test_proxy_trust_is_idempotent_when_bundle_already_trusts_router_ca(self):
+        self.instance.ingress_ca_pem = self.PEM
+        self.instance.get = Mock(side_effect=[
+            {"spec": {"trustedCA": {"name": "user-ca-bundle"}}},
+            {"data": {"ca-bundle.crt": self.OTHER + self.PEM}}])
+        self.instance.apply = Mock()
+        self.instance.oc = Mock()
+        self.instance.ensure_cluster_proxy_trust()
+        self.instance.apply.assert_not_called()
+        self.instance.oc.assert_not_called()
+
+    def test_taskpod_trust_appends_router_ca_only_when_missing(self):
+        self.instance.ingress_ca_pem = self.PEM
+        for existing, expected_applies in ((self.OTHER, 1), (self.OTHER + self.PEM, 0)):
+            with self.subTest(contains_router_ca=existing == self.OTHER + self.PEM):
+                self.instance.get = Mock(side_effect=[
+                    {"metadata": {"name": self.instance.ns}}, {"data": {"ca-bundle.crt": existing}}])
+                self.instance.apply = Mock()
+                self.instance.ensure_taskpod_trust_configmap()
+                self.assertEqual(self.instance.apply.call_count, expected_applies)
+                if expected_applies:
+                    document = self.instance.apply.call_args.args[0][0]
+                    self.assertEqual(document["metadata"]["name"], "trusted-ca")
+                    self.assertEqual(document["metadata"]["namespace"], self.instance.ns)
+                    merged = document["data"]["ca-bundle.crt"]
+                    self.assertIn(self.OTHER.strip(), merged)
+                    self.assertTrue(merged.rstrip("\n").endswith(self.PEM.strip()))
+
+    def test_taskpod_trust_creates_pipeline_namespace_when_absent(self):
+        self.instance.ingress_ca_pem = self.PEM
+        self.instance.get = Mock(side_effect=[None, None])
+        self.instance.apply = Mock()
+        self.instance.ensure_taskpod_trust_configmap()
+        kinds = [[document["kind"] for document in call.args[0]]
+                 for call in self.instance.apply.call_args_list]
+        self.assertEqual(kinds, [["Namespace"], ["ConfigMap"]])
+
+    def test_ensure_cluster_trust_runs_provisioning_in_order(self):
+        order = []
+        self.instance.override = {}
+        for name in ("ensure_ingress_ca_configmaps", "ensure_cluster_proxy_trust",
+                     "ensure_taskpod_trust_configmap"):
+            self.enterContext(patch.object(deploy.Deployment, name,
+                                           side_effect=lambda *args, caught=name: order.append(caught)))
+        with patch.object(deploy, "load_yaml", return_value={
+                "deployer": {"domain": "apps.example.test"},
+                "pipelineNamespace": "tssc-app-ci", "components": {}}), \
+             patch.object(deploy, "merge", side_effect=lambda defaults, override: defaults):
+            self.instance.ensure_cluster_trust()
+        self.assertEqual(order, ["ensure_ingress_ca_configmaps",
+                                 "ensure_cluster_proxy_trust", "ensure_taskpod_trust_configmap"])
+        self.assertEqual(self.instance.ns, "tssc-app-ci")
+
     def test_remediation_loader_reuses_verified_data_and_only_uploads_after_complete_check(self):
         self.instance.ingress_ca_pem = "-----BEGIN CERTIFICATE-----\npublic-ca\n-----END CERTIFICATE-----\n"
         self.instance.route_forward = (SimpleNamespace(poll=lambda: None), 63179, None)
