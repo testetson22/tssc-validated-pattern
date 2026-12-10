@@ -175,6 +175,22 @@ spec:
         AUTH_URL="https://${USERNAME}:${TOKEN}@${GIT_HOST}/${REPO_PATH}.git"
         CLEAN_URL="https://${GIT_HOST}/${REPO_PATH}.git"
 
+        # --- cluster CA trust (private-CA clusters) ----------------------------
+        # git verifies the route certificate like any other HTTPS client. The
+        # git-clone Task reads its bundle from /mnt/trusted-ca; this task's
+        # pods are guaranteed /tekton-custom-certs/ca-bundle.crt by the
+        # OpenShift Pipelines operator, which replicates the cluster Proxy
+        # trustedCA there. Prefer the per-namespace mount when present, fall
+        # back to the operator bundle; on publicly trusted clusters neither
+        # file exists and git keeps its default verification.
+        for CA_BUNDLE in /mnt/trusted-ca/ca-bundle.crt /tekton-custom-certs/ca-bundle.crt; do
+          if [ -f "${CA_BUNDLE}" ]; then
+            echo "INFO: Using mounted CA bundle: ${CA_BUNDLE}"
+            git config --global http.sslCAInfo "${CA_BUNDLE}"
+            break
+          fi
+        done
+
         # --- clone the gitops repo --------------------------------------------
         # The task clones the repo itself (same pod, same uid), so there is no
         # "dubious ownership" problem and no need for safe.directory here --
