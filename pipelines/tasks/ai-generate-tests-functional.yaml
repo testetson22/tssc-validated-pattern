@@ -419,7 +419,16 @@ spec:
             # Ollama/watsonx endpoint). litellm reads OPENAI_API_BASE/OPENAI_API_KEY.
             [ -n "${AI_BASE_URL:-}" ] && export OPENAI_API_BASE="${AI_BASE_URL}"
             export OPENAI_API_KEY="${OPENAI_API_KEY:-placeholder}"
-            case "${MODEL}" in */*) AIDER_MODEL="${MODEL}";; *) AIDER_MODEL="openai/${MODEL}";; esac
+            # litellm needs an explicit provider prefix for custom OpenAI-compatible
+            # endpoints; only models already prefixed with a *known* provider are
+            # passed through. A bare slash test misroutes namespaced endpoints
+            # such as EnMaaS (rits/org/model was previously forwarded unmodified
+            # and litellm rejected it: "LLM Provider NOT provided").
+            case "${MODEL}" in
+              openai/*|anthropic/*|azure/*|bedrock/*|vertex_ai/*|ollama/*|ollama_chat/*|huggingface/*|groq/*|mistral/*|gemini/*|watsonx/*)
+                AIDER_MODEL="${MODEL}" ;;
+              *) AIDER_MODEL="openai/${MODEL}" ;;
+            esac
             # Pass the main sources and the OpenAPI spec as read-only reference
             # (the spec IS the service interface under test); --map-tokens
             # bounds the repo-map context and --subtree-only keeps aider scoped
