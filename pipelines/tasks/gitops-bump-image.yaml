@@ -5,8 +5,15 @@ metadata:
   labels:
     app.kubernetes.io/part-of: maven-build-ci
   annotations:
+    # Replace (delete + recreate) instead of Argo's three-way patch: Tasks
+    # embed their whole script in spec.steps, and a patch that recomputes a
+    # step list against ignoreDifferences can silently fail to land script
+    # changes (observed when the cluster CA-trust block was added: the sync
+    # reported success while the live task kept the old script). In-flight
+    # TaskRuns keep their resolved specs, so Replace is safe mid-run.
     tekton.dev/pipelines.minVersion: "0.41.0"
     tekton.dev/tags: "git, pull-request, gitlab, gitops"
+    argocd.argoproj.io/sync-options: Replace=true
 spec:
   description: >-
     Bump the image tag in a Helm values file of the gitops repository and land
