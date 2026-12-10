@@ -117,6 +117,12 @@ spec:
         - -Dmaven.wagon.http.retryHandler.class=standard
         - -Dmaven.wagon.http.retryHandler.count=5
         - -Dmaven.wagon.http.retryHandler.requestSentEnabled=true
+        # Resolver-transport twins of the wagon flags: Maven 3.8+ serves HTTP
+        # through maven-resolver-transport-http, where the wagon properties
+        # are no-ops and the pooled "has not been leased from this pool"
+        # failures resurface under concurrent builds.
+        - -Daether.connector.http.pooling=false
+        - -Daether.connector.http.connectionMaxTtlSeconds=120
         - package
     # ---------------- RHTPA ----------------
     - name: upload-sbom
