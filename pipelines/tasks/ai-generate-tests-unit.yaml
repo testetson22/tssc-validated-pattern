@@ -92,11 +92,12 @@ spec:
       computeResources:
         # The step is LLM-bound: it waits on the AI backend far longer than it
         # computes, and there is no CPU limit, so the request is a scheduling
-        # hint only. 150m keeps dense demo clusters (every worker pinned within
-        # ~200m of fully requested by the platform stack) able to admit the
-        # pod; unbounded burst above the request preserves compile speed.
+        # hint only. 50m keeps dense demo clusters (workers pinned within a few
+        # hundred millicores of fully requested, and per-run PVC affinity pins
+        # pipeline pods to one node) able to admit the pod; unbounded burst
+        # above the request preserves compile/generation speed.
         requests:
-          cpu: 150m
+          cpu: 50m
           memory: 2Gi
         limits:
           memory: 4Gi

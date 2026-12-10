@@ -169,6 +169,20 @@ spec:
 
         Automated by the maven-build-ci AI test-generation pipeline."
 
+        # --- cluster CA trust (private-CA clusters) ----------------------------
+        # git verifies the route certificate like any HTTPS client; without a
+        # mounted bundle the push below dies with "self-signed certificate in
+        # certificate chain". Prefer the per-namespace trusted-ca mount, fall
+        # back to the OpenShift Pipelines operator's /tekton-custom-certs
+        # bundle; absent both, git keeps its default verification.
+        for CA_BUNDLE in /mnt/trusted-ca/ca-bundle.crt /tekton-custom-certs/ca-bundle.crt; do
+          if [ -f "${CA_BUNDLE}" ]; then
+            echo "INFO: Using mounted CA bundle: ${CA_BUNDLE}"
+            git config --global http.sslCAInfo "${CA_BUNDLE}"
+            break
+          fi
+        done
+
         # Build an authenticated push URL from GIT_URL (strip any scheme/creds).
         REPO_PATH="$(echo "${GIT_URL}" | sed -E 's#^https?://##; s#^[^/]+/##; s#\.git$##')"
         PUSH_URL="https://${USERNAME}:${TOKEN}@${GIT_HOST}/${REPO_PATH}.git"
