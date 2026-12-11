@@ -610,12 +610,24 @@ class Deployment:
         --apply has always done this right after the RHTPA waves; a
         field-sourced deployment run through the root Application needs the
         same patch once components.rhtpaOperator has synced and the server
-        Deployment exists. Reuses the same ignoreDifferences-protected
-        overrides --apply writes.
+        Deployment exists. The same Application ignoreDifferences --apply
+        writes protect the env/mount/strategy overrides from the child's
+        selfHeal, so this is safe to run any time after the operator wave.
         """
         self.load_component_config()
         rhtpa = self.components.get("rhtpaOperator", {})
         require(rhtpa.get("enabled"), "components.rhtpaOperator is disabled; nothing to prepare")
+        application = self.get("application", "rhtpa-operator", "openshift-gitops")
+        require(application, "Application rhtpa-operator is missing; run this once it exists")
+        desired = json.loads(json.dumps(application))
+        self.protect_rhtpa_cpu_requests(desired)
+        if desired["spec"] != application["spec"]:
+            self.oc("patch", "application", "rhtpa-operator", "-n", "openshift-gitops",
+                    "--type=merge",
+                    "-p", json.dumps({"spec": desired["spec"]}))
+            print("Application rhtpa-operator now ignores the server CA/rollout and CR CPU overrides.")
+        else:
+            print("Application rhtpa-operator ignoreDifferences already present; no patch needed.")
         self.configure_rhtpa_server_ca()
 
     def patch_rhtpa_cpu_requests(self):
