@@ -1,9 +1,12 @@
 # Cluster Helpers
 
-Adapted from `ssc-demo-fp` commits `17b758e` and `7712272` for optional legacy
-demo deployment helpers. The current RHDP field-sourced deployment is documented
-in [`RUNBOOK.md`](../RUNBOOK.md) and remains owned by its `bootstrap/`
-Application. The `--apply` coordinator targets a separately configured legacy
+Adapted from `ssc-demo-fp` commits `17b758e` and `7712272` for platform
+preparation and optional legacy demo deployment helpers. The current RHDP
+field-sourced deployment is owned by its `bootstrap/` root Application and is
+documented in the repository [`README.md`](../README.md) (provisioning) and
+[`bootstrap/README.md`](../bootstrap/README.md) (chart design); the
+field-sourced procedure below uses these helpers only for platform readiness.
+The `--apply` coordinator targets a separately configured legacy
 `ssc-demo` source and refuses to apply this repository's field-sourced layout.
 Running the cluster helper without flags is read-only. No helper changes the
 default StorageClass.
@@ -215,17 +218,81 @@ Pipelines operator reverts template edits):
   coordinator appends the router CA to `tssc-app-ci/trusted-ca`; new TaskRun
   pods pick it up on admission, existing runs need recreation.
 
-Both steps (plus the `ssc-router-ca` ConfigMaps) run idempotently during
-`--apply`, and standalone for any layout via:
+Namespaced provisioning (the `ssc-router-ca` ConfigMaps, the per-namespace
+`trusted-ca`, and the `argocd-tls-certs-cm` host entry for the GitLab route)
+is the default; the cluster-wide Proxy change is opt-in because it alters
+platform trust for every consumer:
 
 ```
-cluster/ssc-demo-deploy.py --ensure-trust --values <private-values>
+cluster/ssc-demo-deploy.py --ensure-trust --with-proxy-trust --values <private-values>
 ```
 
-The remaining trust hooks are applied by `--apply` or its documented manual
-equivalents: the RHTPA server `SSL_CERT_FILE` mount, the Argo CD
-`argocd-tls-certs-cm` entry for GitLab-backed Applications (followed by a
-repo-server restart), and the Argo controller RBAC grant.
+The `argocd-tls-certs-cm` entry is append-only per hostname; the repo-server
+caches its pool, so restart its pods (delete them; the operator owns the
+Deployment) after the first entry and after any certificate rotation.
+
+The RHTPA server `SSL_CERT_FILE` mount is applied by `--apply` and, for the
+field-sourced root-Application deployment, standalone once
+`rhtpa-operator` is Healthy:
+
+```
+cluster/ssc-demo-deploy.py --rhtpa-server-trust --values <private-values>
+```
+
+#### Field-Sourced Deployment On A Cluster You Own (ocp-edge94)
+
+The current model deploys this repository's demo through ONE root Argo CD
+Application (`field-content`) pointing at `bootstrap/`; the chart renders the
+per-component child Applications and raises the Argo controller's memory at
+an early sync wave. The helpers below prepare the platform around that flow
+and never deploy the components themselves.
+
+1. **Platform preflight** (read-only; the cluster provides GitOps-ready ODF,
+   and must already provide Keycloak):
+
+   ```
+   SSC_MIN_WORKER_FREE_MCPU=1000 SSC_EXPECT_KEYCLOAK=0 \
+     bash cluster/ssc-demo-cluster.sh --preflight
+   ```
+
+   `SSC_MIN_WORKER_FREE_MCPU` catches request saturation that node-Ready
+   checks miss (the 12-vCPU workers passed every other gate with 165–215m
+   free). ODF reports the NooBaa default BackingStore type; on a
+   non-pv-pool store set `components.quay.noobaaPreflight=false` at the
+   render so the Quay pre-flight hook does not run against it.
+   `SSC_EXPECT_KEYCLOAK=1` requires the `keycloak-initial-admin` Secret once
+   your Keycloak is up: `keycloak-clients` provisions into an existing
+   instance, nothing in this repository installs one.
+2. **GitOps + controller preparation:**
+
+   ```
+   bash cluster/ssc-demo-cluster.sh --bootstrap-gitops
+   bash cluster/ssc-demo-cluster.sh --prepare-gitops --allow-demo-cluster-admin
+   ```
+
+   `--prepare-gitops` grants the demo-only controller binding and RAISES the
+   controller memory to at least 2Gi/8Gi; it never lowers a platform-set
+   higher value, and the field-content chart's own only-raise patch then
+   agrees with it.
+3. **Private-CA trust, before the root Application exists:**
+
+   ```
+   cluster/ssc-demo-deploy.py --ensure-trust --with-proxy-trust --values <private-values>
+   ```
+
+4. **Render with the cluster's deviations and create the root Application.**
+   Set in the render (private values or `--set`): `deployer.domain`,
+   `gitops.repoURL`/`revision` pinned to the reviewed revision,
+   `components.orchestrator.enabled=false` unless it is wanted,
+   `components.quay.noobaaPreflight=false` on non-pv-pool ODF,
+   `components.rhtpaPrerequisites.caConfigMap=ssc-router-ca`, and the AI
+   endpoint/model (`ai.apiUrl`, `ai.model`). Keep the root and every child
+   on the SAME revision: children inherit `gitops.*` from the chart.
+5. **Post-wave steps:** once `rhtpa-operator` is Healthy run
+   `--rhtpa-server-trust`; restart the repo-server pods once for the
+   `argocd-tls-certs-cm` entry; pre-load the AI key into Vault
+   (`<vault.pathPrefix>/ai-api-key`) before the GitLab wave so the seeding
+   Job's `ai-agent-secret` wait completes (see the repository README).
 
 Artifactory is prepared and awaited first, excluding placeholder Secret stubs.
 Then bootstrap Applications are created/reused one at a time in configured

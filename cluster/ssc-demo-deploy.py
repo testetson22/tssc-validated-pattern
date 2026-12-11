@@ -404,6 +404,15 @@ class Deployment:
         self.ingress_ca_pem = pem
         return pem
 
+    def load_component_config(self):
+        """Load bootstrap values + overrides and derive the namespaced settings."""
+        config = merge(load_yaml(ROOT / "bootstrap/values.yaml"), self.override)
+        self.domain = config["deployer"]["domain"]
+        require(valid_domain(self.domain), "Set deployer.domain to the real apps subdomain")
+        self.ns = config["pipelineNamespace"]
+        self.components = config["components"]
+        return config
+
     def ensure_ingress_ca_configmaps(self):
         targets = set()
         prerequisites = self.components.get("rhtpaPrerequisites", {})
@@ -412,6 +421,12 @@ class Deployment:
             targets.add((prerequisites["namespace"], prerequisites.get("caConfigMap", "ssc-router-ca")))
         if rhtpa.get("enabled"):
             targets.add((rhtpa["namespace"], rhtpa.get("serverCaConfigMap", "ssc-router-ca")))
+        if self.components.get("ops", {}).get("enabled"):
+            targets.add((self.ns, prerequisites.get("caConfigMap", "ssc-router-ca")))
+        if self.components.get("gitlab", {}).get("enabled"):
+            # The GitLab seeding Job's populate script verifies the route; the
+            # bootstrap chart wires this same ConfigMap name into its tls knob.
+            targets.add((self.components["gitlab"]["namespace"], prerequisites.get("caConfigMap", "ssc-router-ca")))
         if self.components.get("ops", {}).get("enabled"):
             targets.add((self.ns, prerequisites.get("caConfigMap", "ssc-router-ca")))
         targets = {(namespace, name) for namespace, name in targets if name}
@@ -535,6 +550,37 @@ class Deployment:
         self.apply([configmap])
         print(f"Appended the ingress CA to {namespace}/trusted-ca for TaskRun git-clone verification.")
 
+    def ensure_argocd_tls_certs(self):
+        """Append the ingress CA to openshift-gitops/argocd-tls-certs-cm.
+
+        Argo's repo-server verifies GitLab when it renders Applications with
+        sources in the application repositories. ConfigMap keys are hostnames,
+        so the append is host-keyed and leaves every other entry untouched.
+        The repo-server caches its trust pool: it must be restarted (delete
+        its pods; the operator owns the Deployment, so do not patch it) once
+        after this change and again after any cert rotation.
+        """
+        self.ns_load_guard()
+        pem = self.ingress_certificate_pem()
+        host = f"gitlab-gitlab.{self.domain}"
+        existing = self.get("configmap", "argocd-tls-certs-cm", "openshift-gitops") or {}
+        data = dict(existing.get("data") or {})
+        if data.get(host, "").strip() == pem.strip():
+            print(f"Reuse argocd-tls-certs-cm entry for {host}.")
+            return
+        data[host] = pem
+        configmap = {"apiVersion": "v1", "kind": "ConfigMap",
+                     "metadata": {"name": "argocd-tls-certs-cm", "namespace": "openshift-gitops",
+                                  "labels": {"app.kubernetes.io/managed-by": "ssc-demo-deploy"}},
+                     "data": data}
+        self.apply([configmap])
+        print(f"Added {host} to argocd-tls-certs-cm; restart the repo-server pods to reload it.")
+
+    def ns_load_guard(self):
+        """Namespaced helpers need domain/ns from values; load before direct calls."""
+        if not getattr(self, "components", None):
+            self.load_component_config()
+
     def ensure_cluster_trust(self):
         """Idempotent cluster-side trust provisioning for private-CA installs.
 
@@ -546,16 +592,31 @@ class Deployment:
         reuses matching state and refuses to override a platform-managed
         Proxy trustedCA.
         """
-        config = merge(load_yaml(ROOT / "bootstrap/values.yaml"), self.override)
-        self.domain = config["deployer"]["domain"]
-        require(valid_domain(self.domain), "Set deployer.domain to the real apps subdomain")
-        self.ns = config["pipelineNamespace"]
-        self.components = config["components"]
+        config = self.load_component_config()
         self.ensure_ingress_ca_configmaps()
-        self.ensure_cluster_proxy_trust()
+        if getattr(self.args, "with_proxy_trust", False):
+            self.ensure_cluster_proxy_trust()
+        else:
+            print("Proxy trustedCA wiring skipped (default: namespaced only). Re-run with")
+            print("--with-proxy-trust on clusters whose Pipelines-as-Code reaches GitLab through it.")
         self.ensure_taskpod_trust_configmap()
-        print("Trust hooks owned by --apply or the runbook remain: RHTPA server CA mount, "
-              "argocd-tls-certs-cm for GitLab-backed Applications, Argo controller RBAC.")
+        self.ensure_argocd_tls_certs()
+        print("Remaining post-sync steps: RHTPA server CA mount (--rhtpa-server-trust once")
+        print("rhtpa-operator is Healthy); repo-server restart if argocd-tls-certs-cm changed.")
+
+    def rhtpa_server_trust(self):
+        """Standalone idempotent RHTPA server CA wiring for the field-sourced layout.
+
+        --apply has always done this right after the RHTPA waves; a
+        field-sourced deployment run through the root Application needs the
+        same patch once components.rhtpaOperator has synced and the server
+        Deployment exists. Reuses the same ignoreDifferences-protected
+        overrides --apply writes.
+        """
+        self.load_component_config()
+        rhtpa = self.components.get("rhtpaOperator", {})
+        require(rhtpa.get("enabled"), "components.rhtpaOperator is disabled; nothing to prepare")
+        self.configure_rhtpa_server_ca()
 
     def patch_rhtpa_cpu_requests(self):
         require(self.rhtpa_cpu_request, "RHTPA CPU request was not selected during cluster preflight")
@@ -1370,6 +1431,8 @@ def parser():
     mode.add_argument("--apply", action="store_true", help="Fetch configured source and deploy; mutates cluster resources")
     mode.add_argument("--cleanup-plan", action="store_true", help="Read-only cluster cleanup inventory; no deletion option")
     mode.add_argument("--ensure-trust", action="store_true", help="Idempotent cluster-side CA trust provisioning for private-CA installs; no component deployment")
+    mode.add_argument("--rhtpa-server-trust", action="store_true", help="Idempotent RHTPA server CA mount once rhtpa-operator has synced; no component deployment")
+    result.add_argument("--with-proxy-trust", action="store_true", help="With --ensure-trust: also append the ingress CA to the cluster Proxy trustedCA (cluster-wide; needed for operator-managed consumers like Pipelines-as-Code)")
     result.add_argument("--values", type=Path, required=True, help="Durable private YAML outside the checkout")
     result.add_argument("--source-dir", type=Path, default=ROOT, help="Checkout to inspect for offline plan only")
     result.add_argument("--repo-url", help="Required by --init-values")
@@ -1395,6 +1458,8 @@ def main(argv=None):
             print(json.dumps(deployment.cleanup_plan(), indent=2))
         elif args.ensure_trust:
             deployment.ensure_cluster_trust()
+        elif args.rhtpa_server_trust:
+            deployment.rhtpa_server_trust()
         elif not args.apply:
             deployment.prepare_source(args.source_dir.resolve())
             deployment.show_plan()

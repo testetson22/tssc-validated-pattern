@@ -11,9 +11,11 @@ Default/--preflight: read-only checks; no resources are changed.
   global OperatorGroup in openshift-operators. Never change an existing operator
   channel or Argo CD instance. Wait for the operator and selected Argo CD instance.
 --prepare-gitops: DEMO ONLY. Requires --allow-demo-cluster-admin before any client
-  calls. Grant the selected controller cluster-admin with a deterministic binding
-  and set controller memory requests=2Gi, limits=8Gi; wait for StatefulSet rollout.
-  Bootstrap does NOT perform these privileged/sizing changes.
+  calls. Grant the selected controller cluster-admin with a deterministic binding and
+  RAISE controller memory to at least request 2Gi / limit 8Gi (only-raise: a
+  platform-set higher value is left alone); wait for StatefulSet rollout.
+  Bootstrap does neither. The field-content chart also raises memory at
+  an early sync wave; the two never lower each other.
 Log in separately before running. All actions check login and cluster health.
 
 Environment:
@@ -29,6 +31,14 @@ Environment:
   SSC_STORAGE_NAMESPACE    ODF namespace (default: openshift-storage)
   SSC_STORAGE_CLUSTER_NAME ODF StorageCluster (default: ocs-storagecluster)
   SSC_NOOBAA_NAME           NooBaa instance (default: noobaa)
+SSC_MIN_WORKER_FREE_MCPU  Minimum free CPU (millicores) per Ready worker,
+                           after container requests (default: 0 = skip). A
+                           value such as 1000 catches request saturation that
+                           node-Ready checks miss.
+SSC_EXPECT_KEYCLOAK       When 1, require an Available Keycloak instance and
+                           its admin Secret under SSC_KEYCLOAK_NAMESPACE
+                           (default: keycloak); otherwise the Keycloak
+                           prerequisite check is skipped. Nothing installs it.
 
 install-odf checks filesystem storage but defers ODF readiness until installation.
 filesystem requires the runbook's filesystem RHTPA / disabled Quay overrides.
@@ -170,19 +180,33 @@ prepare_gitops() {
   else
     printf '%s\n' "$desired" | client apply -f -
   fi
-  if ! jq -e '.spec.controller.resources.requests.memory == "2Gi" and
-    .spec.controller.resources.limits.memory == "8Gi"' <<< "$argo" >/dev/null; then
+  # The field-content chart raises these again at its own early sync wave,
+  # and it only ever raises. Mirror that here: raise to 2Gi/8Gi only when the
+  # current values are lower, and never shrink a platform-set higher value
+  # (a forced == patch would then fight both the platform and the chart).
+  if ! jq -e 'def mi: if type != "string" then 0
+      elif endswith("Gi") then sub("Gi$";"") | tonumber * 1024
+      elif endswith("Mi") then sub("Mi$";"") | tonumber else tonumber end;
+    (.spec.controller.resources.requests.memory | mi) >= 2048 and
+    (.spec.controller.resources.limits.memory | mi) >= 8192' <<< "$argo" >/dev/null; then
     client -n "$ARGO_NS" patch argocd "$ARGO_NAME" --type=merge \
       -p '{"spec":{"controller":{"resources":{"requests":{"memory":"2Gi"},"limits":{"memory":"8Gi"}}}}}'
+  else
+    printf 'Controller memory already >= 2Gi request / 8Gi limit; left unchanged.\n'
   fi
   # Argo phase may still be Available while the operator reconciles the old pod.
   wait_json 'controller StatefulSet resources and rollout ready' '
+    def mi: if type != "string" then 0
+      elif endswith("Gi") then sub("Gi$";"") | tonumber * 1024
+      elif endswith("Mi") then sub("Mi$";"") | tonumber else tonumber end;
     any(.spec.template.spec.containers[]?; .name == "argocd-application-controller" and
-      .resources.requests.memory == "2Gi" and .resources.limits.memory == "8Gi") and
+      ((.resources.requests.memory // "" | mi) >= 2048) and
+      ((.resources.limits.memory // "" | mi) >= 8192)) and
     (.spec.replicas > 0) and (.status.observedGeneration >= .metadata.generation) and
     (.status.readyReplicas == .spec.replicas) and (.status.updatedReplicas == .spec.replicas) and
     (.status.currentRevision != null and .status.currentRevision == .status.updateRevision)' \
     -n "$ARGO_NS" get statefulset "$ARGO_NAME-application-controller" --ignore-not-found
+  printf 'Demo GitOps preparation ready: controller cluster-admin granted; memory at least 2Gi request / 8Gi limit.\n'
   printf 'Demo GitOps preparation ready: controller cluster-admin granted; memory requests=2Gi, limits=8Gi.\n'
 }
 
@@ -242,7 +266,55 @@ if [[ "$STORAGE_MODE" == odf ]]; then
     >/dev/null || fail 'Ceph must report HEALTH_OK'
   oc -n "$storage_ns" get noobaa "${SSC_NOOBAA_NAME:-noobaa}" -o json | jq -e \
     '.status.phase == "Ready"' >/dev/null || fail 'NooBaa is not Ready'
+  backing_store_type="$(oc -n "$storage_ns" get backingstore noobaa-default-backing-store \
+    -o json | jq -er '.spec.type // "unknown"' 2>/dev/null || echo unknown)"
+  printf 'NooBaa default BackingStore type: %s\n' "$backing_store_type"
+  if [[ "$backing_store_type" != pv-pool ]]; then
+    printf 'NOTE: non-pv-pool default BackingStore. Set components.quay.noobaaPreflight=false\n' >&2
+    printf 'at the bootstrap render so the Quay pre-flight hook does not patch it.\n' >&2
+  fi
 else
   printf 'ODF readiness skipped (%s). Apply the matching runbook overrides before deployment.\n' "$STORAGE_MODE"
+fi
+
+MIN_WORKER_FREE_MCPU="${SSC_MIN_WORKER_FREE_MCPU:-0}"
+[[ "$MIN_WORKER_FREE_MCPU" =~ ^[0-9]+$ ]] || fail 'SSC_MIN_WORKER_FREE_MCPU must be a nonnegative integer'
+if (( MIN_WORKER_FREE_MCPU > 0 )); then
+  # Free per worker = allocatable CPU minus running-pod requests. Node-Ready
+  # alone misses request saturation: it is what deadlocked the 12-vCPU worker
+  # class (165-215m free), PVC-affinity task pods and RHTPA fallbacks alike.
+  workers_cpu="$(jq '[.items[] | select(.metadata.labels | has("node-role.kubernetes.io/worker"))
+    | {name: .metadata.name,
+       alloc_mcpu: (.status.allocatable.cpu | if type == "string" and endswith("m")
+                    then sub("m$";"") | tonumber
+                    elif type == "string" then tonumber * 1000
+                    else . * 1000 end)}]' <<< "$nodes")"
+  worker_free="$(health_client get pods -A -o json | \
+    jq --slurpfile w <(printf '%s\n' "$workers_cpu") --argjson min "$MIN_WORKER_FREE_MCPU" '
+    (def cpu_m: (.resources.requests.cpu // "0m")
+                | if type == "string" and endswith("m") then sub("m$";"") | tonumber
+                  elif type == "string" then tonumber * 1000 else . * 1000 end;
+    def req_mcpu: ([.spec.containers[]? | cpu_m] | add // 0) as $c
+                | ([.spec.initContainers[]? | cpu_m] | max // 0) as $i
+                | (if $c > $i then $c else $i end);
+    [(.items[] | select(.spec.nodeName != null and .status.phase != "Succeeded" and .status.phase != "Failed")
+       | {node: .spec.nodeName, mcpu: req_mcpu})]
+     | group_by(.node) | map({key: .[0].node, value: (map(.mcpu) | add // 0)}) | from_entries) as $R
+    | [$w[0][] | {name: .name, free_mcpu: (.alloc_mcpu - ($R[.name] // 0))}
+       | select(.free_mcpu < $min)]')"
+  if [[ -n "$worker_free" && "$worker_free" != "[]" ]]; then
+    printf 'ERROR: workers below %sm free CPU after requests:\n' "$MIN_WORKER_FREE_MCPU" >&2
+    printf '%s\n' "$worker_free" | jq -r '.[] | "  \(.name): \(.free_mcpu)m free"' >&2
+    fail 'Workers must retain the requested free CPU after pod requests'
+  fi
+  printf 'Per-worker free CPU passed (>= %sm on every worker).\n' "$MIN_WORKER_FREE_MCPU"
+fi
+
+if [[ "${SSC_EXPECT_KEYCLOAK:-0}" == 1 ]]; then
+  kc_ns="${SSC_KEYCLOAK_NAMESPACE:-keycloak}"
+  kc_secret="${SSC_KEYCLOAK_ADMIN_SECRET:-keycloak-initial-admin}"
+  health_client -n "$kc_ns" get secret "$kc_secret" >/dev/null 2>&1 ||
+    fail "SSC_EXPECT_KEYCLOAK=1 requires Secret $kc_ns/$kc_secret: the demo provisions clients into an EXISTING Keycloak and nothing in this repository installs one"
+  printf 'Keycloak prerequisite present (Secret %s/%s; presence only, contents not read).\n' "$kc_ns" "$kc_secret"
 fi
 printf 'Preflight passed. No cluster resources were changed.\n'

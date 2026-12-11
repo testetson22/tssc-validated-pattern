@@ -37,7 +37,7 @@ spec:
               robotName: {{ $q.robotName | quote }}
               secretName: {{ $q.pushSecretName | quote }}
           noobaa:
-            enabled: {{ $q.objectStorageManaged }}
+            enabled: {{ $q.noobaaPreflight }}
             namespace: {{ $q.noobaaNamespace | quote }}
           vault:
             kvMount: {{ .Values.vault.kvMount | quote }}

@@ -222,6 +222,13 @@ components:
     pushSecretName: quay-push
     objectStorageManaged: true
     noobaaNamespace: openshift-storage
+    # The NooBaa BackingStore pre-flight hook is separate from managed
+    # object storage: the hook patches a pvPool-backed default BackingStore
+    # (256Mi -> 1Gi), an invalid patch against the s3-compatible/RGW-backed
+    # store ODF raises on other cluster classes, where it retries forever.
+    # Keep objectStorageManaged true; disable the hook only on clusters whose
+    # noobaa-default-backing-store is already s3-compatible and Ready.
+    noobaaPreflight: true
 
   rhtas:
     enabled: true

@@ -212,8 +212,9 @@ class DeploymentSafetyTests(unittest.TestCase):
     def test_ensure_cluster_trust_runs_provisioning_in_order(self):
         order = []
         self.instance.override = {}
+        self.instance.args = SimpleNamespace(timeout=30, with_proxy_trust=True)
         for name in ("ensure_ingress_ca_configmaps", "ensure_cluster_proxy_trust",
-                     "ensure_taskpod_trust_configmap"):
+                     "ensure_taskpod_trust_configmap", "ensure_argocd_tls_certs"):
             self.enterContext(patch.object(deploy.Deployment, name,
                                            side_effect=lambda *args, caught=name: order.append(caught)))
         with patch.object(deploy, "load_yaml", return_value={
@@ -221,9 +222,58 @@ class DeploymentSafetyTests(unittest.TestCase):
                 "pipelineNamespace": "tssc-app-ci", "components": {}}), \
              patch.object(deploy, "merge", side_effect=lambda defaults, override: defaults):
             self.instance.ensure_cluster_trust()
-        self.assertEqual(order, ["ensure_ingress_ca_configmaps",
-                                 "ensure_cluster_proxy_trust", "ensure_taskpod_trust_configmap"])
+        self.assertEqual(order, ["ensure_ingress_ca_configmaps", "ensure_cluster_proxy_trust",
+                                 "ensure_taskpod_trust_configmap", "ensure_argocd_tls_certs"])
         self.assertEqual(self.instance.ns, "tssc-app-ci")
+
+    def test_ensure_cluster_trust_skips_proxy_without_opt_in(self):
+        called = []
+        self.instance.override = {}
+        self.instance.args = SimpleNamespace(timeout=30, with_proxy_trust=False)
+        for name in ("ensure_ingress_ca_configmaps", "ensure_cluster_proxy_trust",
+                     "ensure_taskpod_trust_configmap", "ensure_argocd_tls_certs"):
+            self.enterContext(patch.object(deploy.Deployment, name,
+                                           side_effect=lambda *args, caught=name: called.append(caught)))
+        with patch.object(deploy, "load_yaml", return_value={
+                "deployer": {"domain": "apps.example.test"},
+                "pipelineNamespace": "tssc-app-ci", "components": []}), \
+             patch.object(deploy, "merge", side_effect=lambda defaults, override: defaults), \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.instance.ensure_cluster_trust()
+        self.assertNotIn("ensure_cluster_proxy_trust", called)
+        self.assertEqual(called, ["ensure_ingress_ca_configmaps",
+                                 "ensure_taskpod_trust_configmap", "ensure_argocd_tls_certs"])
+
+    def test_ingress_ca_configmaps_cover_gitlab_namespace(self):
+        self.instance.components["gitlab"] = {"enabled": True, "namespace": "gitlab"}
+        self.instance.ingress_ca_pem = self.PEM
+        self.instance.get = Mock(side_effect=lambda kind, name, namespace=None:
+                                 {"namespace": {"metadata": {"name": namespace}}} if kind == "namespace" else None)
+        self.instance.apply = Mock()
+        self.instance.ensure_ingress_ca_configmaps()
+        namespaced = [(call.args[0][0]["metadata"]["namespace"],
+                       call.args[0][0]["metadata"]["name"])
+                      for call in self.instance.apply.call_args_list if call.args[0][0]["kind"] == "ConfigMap"]
+        self.assertIn(("gitlab", "ssc-router-ca"), namespaced)
+
+    def test_argocd_tls_certs_appends_gitlab_host_without_touching_other_entries(self):
+        self.instance.domain = "apps.example.test"
+        self.instance.ingress_ca_pem = self.PEM
+        self.instance.get = Mock(return_value={"data": {
+            "another.example.com": self.OTHER}})
+        self.instance.apply = Mock()
+        self.instance.ensure_argocd_tls_certs()
+        document = self.instance.apply.call_args.args[0][0]
+        self.assertEqual(document["metadata"]["namespace"], "openshift-gitops")
+        self.assertEqual(document["data"]["gitlab-gitlab.apps.example.test"], self.PEM)
+        self.assertEqual(document["data"]["another.example.com"], self.OTHER)
+        # Idempotent: a matching entry reapplies nothing.
+        self.instance.get = Mock(return_value={"data": {
+            "another.example.com": self.OTHER,
+            "gitlab-gitlab.apps.example.test": self.PEM}})
+        self.instance.apply = Mock()
+        self.instance.ensure_argocd_tls_certs()
+        self.instance.apply.assert_not_called()
 
     def test_remediation_loader_reuses_verified_data_and_only_uploads_after_complete_check(self):
         self.instance.ingress_ca_pem = "-----BEGIN CERTIFICATE-----\npublic-ca\n-----END CERTIFICATE-----\n"
