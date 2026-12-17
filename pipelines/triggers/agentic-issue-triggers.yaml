@@ -8,6 +8,7 @@
 #   /generate-tests-unit        ->  agentic-test-generation-unit
 #   /generate-tests-functional   ->  agentic-test-generation-functional
 #   /generate-tests-integration  ->  agentic-test-generation-integration
+#   /generate-tests-atg         ->  agentic-test-generation-atg
 #
 # WHY AN EVENTLISTENER ALONGSIDE PIPELINES-AS-CODE
 # The demo's trigger fabric is deliberately split in two:
@@ -588,6 +589,88 @@ spec:
           # template above (optional workspace; a missing secret hangs the clone
           # pod). For a PRIVATE repo, create a `git-auth` Secret and add it back.
 ---
+# ---- /generate-tests-atg -----------------------------------------------------
+# ATG consumer path: the opt-in alternative to /generate-tests-unit that
+# submits the cloned checkout to the independently deployed ATG service,
+# verifies its digest-bound test-only patch, and re-runs Maven before the
+# issue-linked MR is opened. The legacy unit pipeline remains available for
+# rollback. Shares test-generation-issue-binding (nothing command-specific).
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: atg-demo-issue-template
+  labels:
+    app.kubernetes.io/part-of: maven-build-ci
+spec:
+  params:
+    - name: git-url
+    - name: git-host
+    - name: base-branch
+      default: main
+    - name: scm-provider
+      default: gitlab
+    - name: subdirectory
+      default: source
+    - name: issue-iid
+      default: ""
+    # Workspace backing -- override to match your cluster's storage/config.
+    - name: workspace-size
+      default: 2Gi
+    - name: scm-secret-name
+      default: scm-auth-secret
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: agentic-test-generation-atg-issue-
+        labels:
+          app.kubernetes.io/part-of: maven-build-ci
+          tekton.dev/pipeline: agentic-test-generation-atg
+          trigger: gitlab-issue-atg-demo
+      spec:
+        pipelineRef:
+          name: agentic-test-generation-atg
+        # ATG owns bounded phases (at most 2 generation attempts, review
+        # included); 1h covers the run plus the Maven verify re-run.
+        timeouts:
+          pipeline: "1h"
+        params:
+          - name: git-url
+            value: $(tt.params.git-url)
+          - name: git-host
+            value: $(tt.params.git-host)
+          - name: base-branch
+            value: $(tt.params.base-branch)
+          - name: scm-provider
+            value: $(tt.params.scm-provider)
+          - name: subdirectory
+            value: $(tt.params.subdirectory)
+          - name: scm-secret-name
+            value: $(tt.params.scm-secret-name)
+          - name: issue-iid
+            value: $(tt.params.issue-iid)
+        workspaces:
+          - name: workspace
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: $(tt.params.workspace-size)
+          # maven-settings routes the package/re-verify builds through the
+          # Artifactory mirror, same as the unit template above.
+          - name: maven-settings
+            secret:
+              secretName: maven-settings
+          # atg-auth carries the ATG API caller token (Secret atg-api-caller,
+          # created out-of-band from the authorized lab credential). The
+          # consumer task reads it from a Secret-backed workspace and never
+          # receives a model-provider credential.
+          - name: atg-auth
+            secret:
+              secretName: atg-api-caller
+---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: EventListener
 metadata:
@@ -892,6 +975,56 @@ spec:
         - ref: test-generation-issue-binding
       template:
         ref: test-generation-integration-issue-template
+    - name: gitlab-issue-generate-tests-atg
+      interceptors:
+        # 1) Validate the shared secret token and that this is a comment event.
+        - ref:
+            name: gitlab
+          params:
+            - name: secretRef
+              value:
+                secretName: gitlab-webhook-secret
+                secretKey: secretToken
+            - name: eventTypes
+              value:
+                - "Note Hook"
+        # 2) Only act on issue comments beginning with /generate-tests-atg
+        #    (every /generate-tests-* command name is unique, so startsWith is
+        #    unambiguous), and derive the SCM coordinates. Same
+        #    single-cel-interceptor structure as gitlab-issue-generate-tests-unit
+        #    above.
+        - ref:
+            name: cel
+          params:
+            - name: filter
+              value: >-
+                body.object_attributes.noteable_type == 'Issue' &&
+                body.object_attributes.system == false &&
+                (body.user.username in ['root'] || body.user.username.startsWith('project_')) &&
+                body.object_attributes.note.startsWith('/generate-tests-atg')
+            - name: overlays
+              value:
+                - key: git_host
+                  expression: >-
+                    body.project.git_http_url.parseURL().host
+                # Per-repository SCM credential: map the event's project to
+                # its own token Secret (see the header note). Extend the
+                # mapping when adding an application repository.
+                - key: scm_secret
+                  expression: >-
+                    body.project.path_with_namespace.endsWith('lightwell-java-demo-app') ? 'scm-auth-lightwell-secret' : 'scm-auth-secret'
+                - key: base_branch
+                  expression: >-
+                    (has(body.project.default_branch) && body.project.default_branch != null) ? body.project.default_branch : "main"
+                # The commented-on issue's project-scoped number (iid), as a string,
+                # so the opened MR can link back to it. Falls back to "" if absent.
+                - key: issue_iid
+                  expression: >-
+                    (has(body.issue) && has(body.issue.iid) && body.issue.iid != null) ? string(body.issue.iid) : ""
+      bindings:
+        - ref: test-generation-issue-binding
+      template:
+        ref: atg-demo-issue-template
 ---
 # Expose the EventListener so GitLab can reach it. The GitLab seeding job
 # creates a Note Hook webhook on each application repository pointing at
