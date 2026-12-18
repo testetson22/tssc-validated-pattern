@@ -107,7 +107,7 @@ spec:
       default: ssc-java17-maven
     - name: atg-profile-version
       type: string
-      default: 1.0.6
+      default: 1.0.10
     - name: atg-profile-digest
       type: string
       default: sha256:4c0554927f829b480ff3f77ae5a06feb4c109c8a2d705e46d09fb95f37bb07fd
